@@ -1,0 +1,855 @@
+From 888468cabde85df3a689c5211c0a381c9822874a Mon Sep 17 00:00:00 2001
+From: Yaguang Tang <yaguang.tang@vexxhost.com>
+Date: Fri, 11 Dec 2026 15:12:27 +0000
+Subject: [PATCH] UPSTREAM: <carry>: Use fresh transaction on allocation
+ conflict retry
+
+Previously, PUT /allocations/{consumer_uuid} and POST /allocations
+wrapped consumer attribute updates and alloc_obj.replace_all() inside an
+outer @placement_context_manager.writer transaction, while replace_all()
+used reader.independent to reload bumped resource provider generations on
+ResourceProviderConcurrentUpdateDetected.
+
+Under REPEATABLE-READ isolation (the default in MySQL/MariaDB and
+Percona XtraDB), two concurrent allocation requests that open their
+outer writer transactions before either commits pin the same MVCC read
+view. When the second request hits a generation conflict, replace_all()
+reloaded the new generation from reader.independent without closing or
+rolling back the outer transaction, then retried _set_allocations()
+against the stale snapshot. _check_capacity_exceeded() therefore missed
+the first request's committed allocations, incremented the provider's
+generation again, and committed an overcommitted allocation.
+
+Fix this by keeping the writer transaction boundary inside each retry
+attempt:
+
+- Split the in-transaction allocation write logic into
+  replace_all_in_transaction() and accept an optional before_write
+  callable in _set_allocations() and replace_all() so consumer updates
+  and allocation writes still commit or roll back atomically per
+  attempt, while each retry starts a fresh transaction and MVCC read
+  view.
+- Remove the reader.independent reload workaround from replace_all().
+- Replace the per-handler outer writer wrappers with
+  update_consumers_and_replace_allocations() (restoring original
+  in-memory consumer attributes before each retry attempt and on
+  failure so consumer updates are re-applied after rollback) and
+  update_consumers_and_reshape().
+- Have reshaper.reshape() call replace_all_in_transaction() directly so
+  a generation conflict on an allocation-only provider fails and rolls
+  back immediately instead of retrying inside the active reshape
+  transaction.
+
+Conflicts:
+	placement/handlers/allocation.py
+	placement/handlers/reshaper.py
+	placement/handlers/util.py
+
+Upstream-Review: https://review.opendev.org/c/openstack/placement/+/1020269
+Closes-Bug: #2191736
+Change-Id: Iebb86e87db8b938ed0a41e62616a55d2ae782b0e
+Signed-off-by: Yaguang Tang <yaguang.tang@vexxhost.com>
+(cherry picked from commit 0b65c667c5cf358bcfb6774b0941e3d4eb614aed)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 0832b6eb9d736c5e1f000f3a6d0913885124a52d)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 4dbc8f3316f772b315354a780a7cb4393646d0fc)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 74d460d972e624653fda8d653779fec3b41d2e08)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+(cherry picked from commit 7e3fefcb4698222b5ae250844f5a9840535afa49)
+Signed-off-by: Mohammed Naser <mnaser@vexxhost.com>
+---
+ placement/handlers/allocation.py              |  52 ++--
+ placement/handlers/reshaper.py                |  24 +-
+ placement/handlers/util.py                    |  85 ++++++
+ placement/objects/allocation.py               |  75 ++++--
+ placement/objects/reshaper.py                 |   9 +-
+ placement/tests/functional/db/test_reshape.py |  85 ++++++
+ placement/tests/functional/test_allocation.py | 252 ++++++++++++++++++
+ ...on-retry-transaction-a7c3e91b42d08f56.yaml |  14 +
+ 8 files changed, 516 insertions(+), 80 deletions(-)
+ create mode 100644 releasenotes/notes/fix-allocation-retry-transaction-a7c3e91b42d08f56.yaml
+
+diff --git a/placement/handlers/allocation.py b/placement/handlers/allocation.py
+index 33aaae12..71cebe21 100644
+--- a/placement/handlers/allocation.py
++++ b/placement/handlers/allocation.py
+@@ -22,7 +22,6 @@ from oslo_utils import timeutils
+ from oslo_utils import uuidutils
+ import webob
+ 
+-from placement import db_api
+ from placement import errors
+ from placement import exception
+ from placement.handlers import util as data_util
+@@ -451,29 +450,19 @@ def _set_allocations_for_consumer(req, schema):
+                                                allocation['resources'])
+             allocation_objects.extend(new_allocations)
+ 
+-    @db_api.placement_context_manager.writer
+-    def _update_consumers_and_create_allocations(ctx):
+-        # Update consumer attributes if requested attributes are different.
+-        # NOTE(melwitt): This will not raise ConcurrentUpdateDetected, that
+-        # happens later in AllocationList.replace_all()
+-        data_util.update_consumers([consumer], {consumer_uuid: request_attr})
+-
+-        alloc_obj.replace_all(ctx, allocation_objects)
+-        LOG.debug("Successfully wrote allocations %s", allocation_objects)
+-
+-    def _create_allocations():
++    try:
+         try:
+-            # NOTE(melwitt): Group the consumer and allocation database updates
+-            # in a single transaction so that updates get rolled back
+-            # automatically in the event of a consumer generation conflict.
+-            _update_consumers_and_create_allocations(context)
++            # Group the consumer and allocation database updates in a single
++            # transaction per retry attempt so that updates get rolled back
++            # automatically on conflict and retries see a fresh DB snapshot.
++            data_util.update_consumers_and_replace_allocations(
++                context, [consumer], {consumer_uuid: request_attr},
++                allocation_objects)
++            LOG.debug("Successfully wrote allocations %s", allocation_objects)
+         except Exception:
+             with excutils.save_and_reraise_exception():
+                 if created_new_consumer:
+                     delete_consumers([consumer])
+-
+-    try:
+-        _create_allocations()
+     # InvalidInventory is a parent for several exceptions that
+     # indicate either that Inventory is not present, or that
+     # capacity limits have been exceeded.
+@@ -561,28 +550,17 @@ def set_allocations(req):
+     # generations (if applicable) check all in one go.
+     allocations = create_allocation_list(context, data, consumers)
+ 
+-    @db_api.placement_context_manager.writer
+-    def _update_consumers_and_create_allocations(ctx):
+-        # Update consumer attributes if requested attributes are different.
+-        # NOTE(melwitt): This will not raise ConcurrentUpdateDetected, that
+-        # happens later in AllocationList.replace_all()
+-        data_util.update_consumers(consumers.values(), requested_attrs)
+-
+-        alloc_obj.replace_all(ctx, allocations)
+-        LOG.debug("Successfully wrote allocations %s", allocations)
+-
+-    def _create_allocations():
++    try:
+         try:
+-            # NOTE(melwitt): Group the consumer and allocation database updates
+-            # in a single transaction so that updates get rolled back
+-            # automatically in the event of a consumer generation conflict.
+-            _update_consumers_and_create_allocations(context)
++            # Group the consumer and allocation database updates in a single
++            # transaction per retry attempt so that updates get rolled back
++            # automatically on conflict and retries see a fresh DB snapshot.
++            data_util.update_consumers_and_replace_allocations(
++                context, consumers.values(), requested_attrs, allocations)
++            LOG.debug("Successfully wrote allocations %s", allocations)
+         except Exception:
+             with excutils.save_and_reraise_exception():
+                 delete_consumers(new_consumers_created)
+-
+-    try:
+-        _create_allocations()
+     except exception.NotFound as exc:
+         raise webob.exc.HTTPBadRequest(
+             "Unable to allocate inventory %(error)s" % {'error': exc})
+diff --git a/placement/handlers/reshaper.py b/placement/handlers/reshaper.py
+index d92bf38a..c3f6d391 100644
+--- a/placement/handlers/reshaper.py
++++ b/placement/handlers/reshaper.py
+@@ -22,7 +22,6 @@ import copy
+ from oslo_utils import excutils
+ import webob
+ 
+-from placement import db_api
+ from placement import errors
+ from placement import exception
+ # TODO(cdent): That we are doing this suggests that there's stuff to be
+@@ -31,7 +30,6 @@ from placement.handlers import allocation
+ from placement.handlers import inventory
+ from placement.handlers import util as data_util
+ from placement import microversion
+-from placement.objects import reshaper
+ from placement.objects import resource_provider as rp_obj
+ from placement.policies import reshaper as policies
+ from placement.schemas import reshaper as schema
+@@ -103,27 +101,17 @@ def reshape(req):
+     allocation_objects = allocation.create_allocation_list(
+         context, allocations, consumers)
+ 
+-    @db_api.placement_context_manager.writer
+-    def _update_consumers_and_create_allocations(ctx):
+-        # Update consumer attributes if requested attributes are different.
+-        # NOTE(melwitt): This will not raise ConcurrentUpdateDetected, that
+-        # happens later in AllocationList.replace_all()
+-        data_util.update_consumers(consumers.values(), requested_attrs)
+-
+-        reshaper.reshape(ctx, inventory_by_rp, allocation_objects)
+-
+-    def _create_allocations():
++    try:
+         try:
+-            # NOTE(melwitt): Group the consumer and allocation database updates
++            # NOTE(melwitt): Group the consumer and reshape database updates
+             # in a single transaction so that updates get rolled back
+-            # automatically in the event of a consumer generation conflict.
+-            _update_consumers_and_create_allocations(context)
++            # automatically in the event of a generation conflict.
++            data_util.update_consumers_and_reshape(
++                context, consumers.values(), requested_attrs,
++                inventory_by_rp, allocation_objects)
+         except Exception:
+             with excutils.save_and_reraise_exception():
+                 allocation.delete_consumers(new_consumers_created)
+-
+-    try:
+-        _create_allocations()
+     # Generation conflict is a (rare) possibility in a few different
+     # places in reshape().
+     except exception.ConcurrentUpdateDetected as exc:
+diff --git a/placement/handlers/util.py b/placement/handlers/util.py
+index 3028040e..d32cd243 100644
+--- a/placement/handlers/util.py
++++ b/placement/handlers/util.py
+@@ -14,13 +14,17 @@
+ import collections
+ 
+ from oslo_log import log as logging
++from oslo_utils import excutils
+ import webob
+ 
++from placement import db_api
+ from placement import errors
+ from placement import exception
++from placement.objects import allocation as alloc_obj
+ from placement.objects import consumer as consumer_obj
+ from placement.objects import consumer_type as consumer_type_obj
+ from placement.objects import project as project_obj
++from placement.objects import reshaper
+ from placement.objects import user as user_obj
+ 
+ 
+@@ -238,3 +242,84 @@ def update_consumers(consumers, request_attrs):
+                       "consumer record.", consumer.uuid)
+             consumer.consumer_type_id = consumer_type_id
+             consumer.update()
++
++
++def update_consumers_and_replace_allocations(ctx, consumers, request_attrs,
++                                             allocations):
++    """Update consumers and replace allocations atomically per retry attempt.
++
++    Consumer attribute updates and allocation writes execute together inside
++    each writer transaction attempt of ``alloc_obj.replace_all()``. Keeping the
++    transaction boundary inside the retry loop ensures that a resource provider
++    generation conflict rolls back the entire transaction (including consumer
++    updates) and retries in a fresh transaction with an up-to-date database
++    read view.
++
++    :param ctx: the RequestContext
++    :param consumers: an iterable of Consumer objects
++    :param request_attrs: a dict of RequestAttr objects by consumer_uuid
++    :param allocations: a list of Allocation objects to write
++    """
++    consumers = list(consumers)
++    original_attrs = {
++        consumer.uuid: (
++            consumer.project,
++            consumer.user,
++            consumer.consumer_type_id,
++        )
++        for consumer in consumers
++    }
++
++    def _restore_consumers():
++        for consumer in consumers:
++            (consumer.project,
++             consumer.user,
++             consumer.consumer_type_id) = original_attrs[consumer.uuid]
++
++    def _update_consumers():
++        # Restore original in-memory consumer attributes before each attempt so
++        # that if a previous transaction rolled back (due to a resource
++        # provider generation conflict or database deadlock),
++        # update_consumers() still sees the differences and re-applies the DB
++        # updates in the new transaction.
++        _restore_consumers()
++        # NOTE(melwitt): This will not raise ConcurrentUpdateDetected, that
++        # happens later in replace_all_in_transaction().
++        update_consumers(consumers, request_attrs)
++
++    try:
++        alloc_obj.replace_all(ctx, allocations, before_write=_update_consumers)
++    except Exception:
++        with excutils.save_and_reraise_exception():
++            _restore_consumers()
++
++
++@db_api.placement_context_manager.writer
++def update_consumers_and_reshape(ctx, consumers, request_attrs,
++                                 inventories, allocations):
++    """Update consumers and reshape in one database transaction.
++
++    :param ctx: the RequestContext
++    :param consumers: an iterable of Consumer objects
++    :param request_attrs: a dict of RequestAttr objects by consumer_uuid
++    :param inventories: dict of ResourceProvider to list of Inventory objects
++    :param allocations: a list of Allocation objects to write
++    """
++    consumers = list(consumers)
++    original_attrs = {
++        consumer.uuid: (
++            consumer.project,
++            consumer.user,
++            consumer.consumer_type_id,
++        )
++        for consumer in consumers
++    }
++    try:
++        update_consumers(consumers, request_attrs)
++        reshaper.reshape(ctx, inventories, allocations)
++    except Exception:
++        with excutils.save_and_reraise_exception():
++            for consumer in consumers:
++                (consumer.project,
++                 consumer.user,
++                 consumer.consumer_type_id) = original_attrs[consumer.uuid]
+diff --git a/placement/objects/allocation.py b/placement/objects/allocation.py
+index e56f44d1..d3d2da64 100644
+--- a/placement/objects/allocation.py
++++ b/placement/objects/allocation.py
+@@ -315,13 +315,14 @@ def _get_allocations_by_consumer_uuid(ctx, consumer_uuid):
+     return [dict(r._mapping) for r in ctx.session.execute(sel)]
+ 
+ 
+-@oslo_db_api.wrap_db_retry(max_retries=5, retry_on_deadlock=True)
+-@db_api.placement_context_manager.writer
+-def _set_allocations(context, allocs):
+-    """Write a set of allocations.
++def replace_all_in_transaction(context, allocs):
++    """Write a set of allocations within an active writer transaction.
+ 
+-    We must check that there is capacity for each allocation.
+-    If there is not we roll back the entire set.
++    This helper performs capacity checks, writes allocations, increments
++    resource provider and consumer generations, and cleans up consumers with no
++    remaining allocations. It must be called from within an active
++    ``placement_context_manager.writer`` transaction and does not perform
++    server-side conflict retries.
+ 
+     :raises `exception.ResourceClassNotFound` if any resource class in any
+             allocation in allocs cannot be found in either the DB.
+@@ -402,6 +403,27 @@ def _set_allocations(context, allocs):
+         context, consumers_to_check)
+ 
+ 
++@oslo_db_api.wrap_db_retry(max_retries=5, retry_on_deadlock=True)
++@db_api.placement_context_manager.writer
++def _set_allocations(context, allocs, before_write=None):
++    """Write a set of allocations in a database transaction.
++
++    We must check that there is capacity for each allocation.
++    If there is not we roll back the entire set.
++
++    :param context: `placement.context.RequestContext` object.
++    :param allocs: List of `Allocation` objects to write.
++    :param before_write: Optional callable executed within the same writer
++                         transaction before writing allocations so any
++                         additional updates (such as consumer attribute
++                         updates) commit or roll back atomically with the
++                         allocations.
++    """
++    if before_write is not None:
++        before_write()
++    replace_all_in_transaction(context, allocs)
++
++
+ def get_all_by_resource_provider(context, rp):
+     db_allocs = _get_allocations_by_provider_id(context, rp.id)
+     # Build up a list of Allocation objects, setting the Allocation object
+@@ -482,7 +504,7 @@ def get_all_by_consumer_id(context, consumer_id):
+     return alloc_list
+ 
+ 
+-def replace_all(context, alloc_list):
++def replace_all(context, alloc_list, before_write=None):
+     """Replace the supplied allocations.
+ 
+     :note: This method always deletes all allocations for all consumers
+@@ -490,18 +512,36 @@ def replace_all(context, alloc_list):
+            the consumer's allocations with the Allocation objects. In doing
+            so, it will end up setting the Allocation.id attribute of each
+            Allocation object.
++
++    :note: This method must NOT be called from within an existing database
++           transaction. Each retry attempt must execute in a fresh database
++           transaction so that under REPEATABLE-READ isolation the capacity
++           check reads committed allocations from concurrent transactions
++           instead of a stale snapshot. Use ``before_write`` for work that
++           must commit or roll back atomically with each attempt, or call
++           ``replace_all_in_transaction`` directly when already inside an
++           outer transaction.
++
++    :param context: `placement.context.RequestContext` object.
++    :param alloc_list: List of `Allocation` objects to write.
++    :param before_write: Optional callable executed at the start of each
++                         writer transaction attempt before writing allocations.
+     """
+     # Retry _set_allocations server side if there is a
+     # ResourceProviderConcurrentUpdateDetected. We don't care about
+     # sleeping, we simply want to reset the resource provider objects
+-    # and try again. For sake of simplicity (and because we don't have
+-    # easy access to the information) we reload all the resource
+-    # providers that may be present.
++    # and try again in a fresh database transaction. For sake of simplicity
++    # (and because we don't have easy access to the information) we reload
++    # all the resource providers that may be present.
+     retries = context.config.placement.allocation_conflict_retry_count
+     while retries:
+         retries -= 1
+         try:
+-            _set_allocations(context, alloc_list)
++            if before_write is not None:
++                _set_allocations(context, alloc_list,
++                                 before_write=before_write)
++            else:
++                _set_allocations(context, alloc_list)
+             break
+         except exception.ResourceProviderConcurrentUpdateDetected:
+             LOG.debug('Retrying allocations write on resource provider '
+@@ -511,17 +551,8 @@ def replace_all(context, alloc_list):
+                 alloc.resource_provider.uuid for alloc in alloc_list)
+             seen_rps = {}
+             for rp_uuid in alloc_rp_uuids:
+-                # NOTE(melwitt): We use a separate database transaction to read
+-                # the resource provider because we might be wrapped in an outer
+-                # database transaction when we reach here. We want to get an
+-                # up-to-date generation value in case a racing request has
+-                # changed it after we began an outer transaction and this is
+-                # the first time we are reading the resource provider records
+-                # during our transaction.
+-                db_context_manager = db_api.placement_context_manager
+-                with db_context_manager.reader.independent.using(context):
+-                    seen_rps[rp_uuid] = rp_obj.ResourceProvider.get_by_uuid(
+-                        context, rp_uuid)
++                seen_rps[rp_uuid] = rp_obj.ResourceProvider.get_by_uuid(
++                    context, rp_uuid)
+             for alloc in alloc_list:
+                 rp_uuid = alloc.resource_provider.uuid
+                 alloc.resource_provider = seen_rps[rp_uuid]
+diff --git a/placement/objects/reshaper.py b/placement/objects/reshaper.py
+index cde37dc7..0e89ed72 100644
+--- a/placement/objects/reshaper.py
++++ b/placement/objects/reshaper.py
+@@ -50,7 +50,8 @@ def reshape(ctx, inventories, allocations):
+     # in this transaction. We keep a cache of these because as we perform the
+     # various operations on the providers, their generations increment and we
+     # want to "inject" the changed resource provider objects into the
+-    # AllocationList's objects before calling AllocationList.replace_all().
++    # AllocationList's objects before calling
++    # alloc_obj.replace_all_in_transaction().
+     # We start with the providers in the allocation objects, but only use one
+     # if we don't find it in the inventories.
+     affected_providers = {alloc.resource_provider.uuid: alloc.resource_provider
+@@ -102,9 +103,11 @@ def reshape(ctx, inventories, allocations):
+         if rp_uuid in affected_providers:
+             alloc.resource_provider = affected_providers[rp_uuid]
+ 
+-    # Now we can replace all the allocations
++    # Now we can replace all the allocations within the active reshape
++    # transaction (do not retry on generation conflicts inside this
++    # transaction).
+     LOG.debug("reshaping: attempting allocation replacement")
+-    alloc_obj.replace_all(ctx, allocations)
++    alloc_obj.replace_all_in_transaction(ctx, allocations)
+ 
+     # And finally, we can set the inventories to their actual desired state.
+     for rp, new_inv_list in inventories.items():
+diff --git a/placement/tests/functional/db/test_reshape.py b/placement/tests/functional/db/test_reshape.py
+index 11000753..c616d7f7 100644
+--- a/placement/tests/functional/db/test_reshape.py
++++ b/placement/tests/functional/db/test_reshape.py
+@@ -349,3 +349,88 @@ class ReshapeTestCase(tb.PlacementDbBaseTestCase):
+         self.assertRaises(
+             exception.ConcurrentUpdateDetected,
+             reshaper.reshape, self.ctx, after_inventories, after_allocs)
++
++    def test_reshape_concurrent_allocation_provider_update(self):
++        """Verify reshape() fails immediately without retrying when a provider
++        referenced only in allocations has a concurrent generation update,
++        rolling back interim inventory changes.
++        """
++        i1_uuid = uuids.instance1
++        i1_consumer = consumer_obj.Consumer(
++            self.ctx, uuid=i1_uuid, user=self.user_obj,
++            project=self.project_obj)
++        i1_consumer.create()
++
++        i2_uuid = uuids.instance2
++        i2_consumer = consumer_obj.Consumer(
++            self.ctx, uuid=i2_uuid, user=self.user_obj,
++            project=self.project_obj)
++        i2_consumer.create()
++
++        cn1 = self._create_provider('cn1')
++        tb.add_inventory(cn1, 'VCPU', 16)
++        tb.add_inventory(cn1, 'MEMORY_MB', 32768)
++
++        # Separate provider referenced only in allocations, not in inventories.
++        ss = self._create_provider('ss')
++        tb.add_inventory(ss, 'DISK_GB', 1000)
++
++        alloc_obj.replace_all(self.ctx, [
++            alloc_obj.Allocation(
++                resource_provider=cn1, resource_class='VCPU',
++                consumer=i1_consumer, used=2),
++            alloc_obj.Allocation(
++                resource_provider=cn1, resource_class='MEMORY_MB',
++                consumer=i1_consumer, used=1024),
++        ])
++
++        cn1_numa0 = self._create_provider('cn1_numa0', parent=cn1.uuid)
++        after_inventories = {
++            cn1: [
++                inv_obj.Inventory(
++                    resource_provider=cn1,
++                    resource_class='MEMORY_MB', total=32768, reserved=0,
++                    max_unit=32768, min_unit=1, step_size=1,
++                    allocation_ratio=1.0),
++            ],
++            cn1_numa0: [
++                inv_obj.Inventory(
++                    resource_provider=cn1_numa0,
++                    resource_class='VCPU', total=8, reserved=0,
++                    max_unit=8, min_unit=1, step_size=1,
++                    allocation_ratio=1.0),
++            ],
++        }
++
++        i1_consumer = consumer_obj.Consumer.get_by_uuid(self.ctx, i1_uuid)
++        after_allocs = [
++            alloc_obj.Allocation(
++                resource_provider=cn1_numa0, resource_class='VCPU',
++                consumer=i1_consumer, used=2),
++            alloc_obj.Allocation(
++                resource_provider=cn1, resource_class='MEMORY_MB',
++                consumer=i1_consumer, used=1024),
++            alloc_obj.Allocation(
++                resource_provider=ss, resource_class='DISK_GB',
++                consumer=i1_consumer, used=100),
++        ]
++
++        # Simulate another thread concurrently allocating on ss, bumping ss's
++        # generation after reshape() captured its copy of ss.
++        ss_concurrent = rp_obj.ResourceProvider.get_by_uuid(self.ctx, ss.uuid)
++        alloc_obj.replace_all(self.ctx, [
++            alloc_obj.Allocation(
++                resource_provider=ss_concurrent, resource_class='DISK_GB',
++                consumer=i2_consumer, used=200),
++        ])
++
++        self.assertRaises(
++            exception.ResourceProviderConcurrentUpdateDetected,
++            reshaper.reshape, self.ctx, after_inventories, after_allocs)
++
++        # Interim inventory changes on cn1 and cn1_numa0 must be rolled back.
++        cn1_inv = inv_obj.get_all_by_resource_provider(self.ctx, cn1)
++        self.assertEqual({'VCPU', 'MEMORY_MB'},
++                         {inv.resource_class for inv in cn1_inv})
++        numa0_inv = inv_obj.get_all_by_resource_provider(self.ctx, cn1_numa0)
++        self.assertEqual([], numa0_inv)
+diff --git a/placement/tests/functional/test_allocation.py b/placement/tests/functional/test_allocation.py
+index d721aa26..0382ee15 100644
+--- a/placement/tests/functional/test_allocation.py
++++ b/placement/tests/functional/test_allocation.py
+@@ -17,7 +17,9 @@ from oslo_utils.fixture import uuidsentinel as uuids
+ 
+ from placement import direct
+ from placement import exception
++from placement.objects import allocation as alloc_obj
+ from placement.objects import project as project_obj
++from placement.objects import resource_provider as rp_obj
+ from placement.tests.functional import base
+ 
+ 
+@@ -166,3 +168,253 @@ class TestAllocationProjectCreateRace(base.TestCase):
+             url = '/reshaper'
+             resp = client.post(url, data=alloc_data, headers=self.headers)
+             self.assertEqual(204, resp.status_code)
++
++
++class TestAllocationRetryTransactionIsolation(base.TestCase):
++    """Verify that allocation conflict retries run in fresh DB transactions.
++
++    When PUT /allocations/{consumer_uuid} or POST /allocations hits a
++    ResourceProviderConcurrentUpdateDetected conflict, each retry attempt must
++    roll back its writer transaction (including any consumer updates) and open
++    a new transaction so that capacity checks under REPEATABLE-READ isolation
++    do not reuse a stale snapshot.
++    """
++
++    def setUp(self):
++        super(TestAllocationRetryTransactionIsolation, self).setUp()
++        self.headers = {
++            'x-auth-token': 'admin',
++            'content-type': 'application/json',
++            'OpenStack-API-Version': 'placement 1.38',
++            'X_ROLES': 'admin,service',
++        }
++        conf = self.conf_fixture.conf
++        with direct.PlacementDirect(conf) as client:
++            resp = client.post(
++                '/resource_providers',
++                data=jsonutils.dump_as_bytes({
++                    'name': 'rp1',
++                    'uuid': uuids.rp,
++                }),
++                headers=self.headers)
++            self.assertEqual(200, resp.status_code)
++            resp = client.put(
++                '/resource_providers/%s/inventories' % uuids.rp,
++                data=jsonutils.dump_as_bytes({
++                    'inventories': {
++                        orc.MEMORY_MB: {
++                            'total': 1024,
++                        },
++                    },
++                    'resource_provider_generation': 0,
++                }),
++                headers=self.headers)
++            self.assertEqual(200, resp.status_code)
++
++    def _allocate(self, client, consumer_uuid, used,
++                  project_id=uuids.project, user_id=uuids.user,
++                  consumer_generation=None, consumer_type='INSTANCE'):
++        return client.put(
++            '/allocations/%s' % consumer_uuid,
++            data=jsonutils.dump_as_bytes({
++                'allocations': {
++                    uuids.rp: {
++                        'resources': {
++                            orc.MEMORY_MB: used,
++                        },
++                    },
++                },
++                'project_id': project_id,
++                'user_id': user_id,
++                'consumer_generation': consumer_generation,
++                'consumer_type': consumer_type,
++            }),
++            headers=self.headers)
++
++    def _run_conflict_race(self, client, submit_func, consumer_c_used=512):
++        """Force a resource provider generation conflict on attempt 1 and a
++        capacity-exhausting allocation before attempt 2.
++        """
++        real_replace_all = alloc_obj.replace_all
++        real_in_tx = alloc_obj.replace_all_in_transaction
++        real_get_rp = rp_obj.ResourceProvider.get_by_uuid
++        seen_sessions = []
++        state = {'raced_attempt1': False, 'raced_attempt2': False}
++
++        def hooked_replace_all(context, alloc_list, **kwargs):
++            # Trigger a concurrent allocation after Request B has loaded rp
++            # (with stale generation) but before attempt 1 starts writing.
++            if not state['raced_attempt1']:
++                state['raced_attempt1'] = True
++                resp = self._allocate(client, uuids.consumer_a, 512)
++                self.assertEqual(204, resp.status_code)
++            return real_replace_all(context, alloc_list, **kwargs)
++
++        def hooked_in_tx(context, allocs):
++            if any(a.consumer.uuid == uuids.consumer_b for a in allocs):
++                if seen_sessions:
++                    # Previous attempt's session must have closed/rolled back
++                    # before the retry begins.
++                    self.assertFalse(seen_sessions[-1].in_transaction())
++                seen_sessions.append(context.session)
++            return real_in_tx(context, allocs)
++
++        def hooked_get_rp(cls, context, rp_uuid):
++            # During retry reload for consumer_b (outside any writer
++            # transaction), simulate a second concurrent consumer taking the
++            # remaining capacity.
++            if (state['raced_attempt1'] and not state['raced_attempt2'] and
++                    len(seen_sessions) == 1):
++                state['raced_attempt2'] = True
++                resp = self._allocate(
++                    client, uuids.consumer_c, consumer_c_used)
++                self.assertEqual(204, resp.status_code)
++            return real_get_rp(context, rp_uuid)
++
++        self.useFixture(fixtures.MonkeyPatch(
++            'placement.objects.allocation.replace_all',
++            hooked_replace_all))
++        self.useFixture(fixtures.MonkeyPatch(
++            'placement.objects.allocation.replace_all_in_transaction',
++            hooked_in_tx))
++        self.useFixture(fixtures.MonkeyPatch(
++            'placement.objects.resource_provider.'
++            'ResourceProvider.get_by_uuid',
++            classmethod(hooked_get_rp)))
++
++        resp = submit_func()
++        self.assertEqual(409, resp.status_code)
++        self.assertEqual(2, len(seen_sessions))
++        self.assertIsNot(seen_sessions[0], seen_sessions[1])
++
++        # Verify total usage never exceeded capacity.
++        usage_resp = client.get(
++            '/resource_providers/%s/usages' % uuids.rp,
++            headers=self.headers)
++        self.assertEqual(200, usage_resp.status_code)
++        self.assertEqual(
++            {orc.MEMORY_MB: 1024},
++            usage_resp.json()['usages'])
++
++    def test_put_allocations_retry_uses_fresh_transaction(self):
++        conf = self.conf_fixture.conf
++        with direct.PlacementDirect(conf) as client:
++            self._run_conflict_race(
++                client,
++                lambda: self._allocate(client, uuids.consumer_b, 512))
++
++    def test_post_allocations_retry_uses_fresh_transaction(self):
++        conf = self.conf_fixture.conf
++        with direct.PlacementDirect(conf) as client:
++            payload = jsonutils.dump_as_bytes({
++                uuids.consumer_b: {
++                    'project_id': uuids.project,
++                    'user_id': uuids.user,
++                    'consumer_generation': None,
++                    'consumer_type': 'INSTANCE',
++                    'allocations': {
++                        uuids.rp: {
++                            'resources': {
++                                orc.MEMORY_MB: 512,
++                            },
++                        },
++                    },
++                },
++            })
++            self._run_conflict_race(
++                client,
++                lambda: client.post(
++                    '/allocations', data=payload, headers=self.headers))
++
++    def test_consumer_update_persists_across_retry(self):
++        """Consumer attribute changes must be re-applied in the retry
++        transaction after attempt 1 rolls back on an RP generation conflict.
++        """
++        conf = self.conf_fixture.conf
++        with direct.PlacementDirect(conf) as client:
++            # Create consumer_b with initial project/user/type and 256 MB.
++            resp = self._allocate(
++                client, uuids.consumer_b, 256,
++                project_id=uuids.project_1, user_id=uuids.user_1,
++                consumer_generation=None, consumer_type='TYPE_A')
++            self.assertEqual(204, resp.status_code)
++
++            real_replace_all = alloc_obj.replace_all
++            real_in_tx = alloc_obj.replace_all_in_transaction
++            seen_sessions = []
++            raced = {'done': False}
++
++            def hooked_replace_all(context, alloc_list, **kwargs):
++                if not raced['done']:
++                    raced['done'] = True
++                    r = self._allocate(client, uuids.consumer_a, 256)
++                    self.assertEqual(204, r.status_code)
++                return real_replace_all(context, alloc_list, **kwargs)
++
++            def hooked_in_tx(context, allocs):
++                if any(a.consumer.uuid == uuids.consumer_b for a in allocs):
++                    if seen_sessions:
++                        self.assertFalse(seen_sessions[-1].in_transaction())
++                    seen_sessions.append(context.session)
++                return real_in_tx(context, allocs)
++
++            self.useFixture(fixtures.MonkeyPatch(
++                'placement.objects.allocation.replace_all',
++                hooked_replace_all))
++            self.useFixture(fixtures.MonkeyPatch(
++                'placement.objects.allocation.replace_all_in_transaction',
++                hooked_in_tx))
++
++            # Update consumer_b's project, user, consumer_type, and usage.
++            resp = self._allocate(
++                client, uuids.consumer_b, 512,
++                project_id=uuids.project_2, user_id=uuids.user_2,
++                consumer_generation=1, consumer_type='TYPE_B')
++            self.assertEqual(204, resp.status_code)
++            self.assertEqual(2, len(seen_sessions))
++            self.assertIsNot(seen_sessions[0], seen_sessions[1])
++
++            # Confirm the consumer attributes were persisted on the retry.
++            get_resp = client.get(
++                '/allocations/%s' % uuids.consumer_b,
++                headers=self.headers)
++            self.assertEqual(200, get_resp.status_code)
++            body = get_resp.json()
++            self.assertEqual(uuids.project_2, body['project_id'])
++            self.assertEqual(uuids.user_2, body['user_id'])
++            self.assertEqual('TYPE_B', body['consumer_type'])
++            self.assertEqual(
++                512,
++                body['allocations'][uuids.rp]['resources'][orc.MEMORY_MB])
++
++    def test_consumer_update_rolls_back_on_retry_failure(self):
++        """Consumer attribute changes must roll back when the retry fails due
++        to capacity exhaustion.
++        """
++        conf = self.conf_fixture.conf
++        with direct.PlacementDirect(conf) as client:
++            resp = self._allocate(
++                client, uuids.consumer_b, 256,
++                project_id=uuids.project_1, user_id=uuids.user_1,
++                consumer_generation=None, consumer_type='TYPE_A')
++            self.assertEqual(204, resp.status_code)
++
++            self._run_conflict_race(
++                client,
++                lambda: self._allocate(
++                    client, uuids.consumer_b, 512,
++                    project_id=uuids.project_2, user_id=uuids.user_2,
++                    consumer_generation=1, consumer_type='TYPE_B'),
++                consumer_c_used=256)
++
++            get_resp = client.get(
++                '/allocations/%s' % uuids.consumer_b,
++                headers=self.headers)
++            self.assertEqual(200, get_resp.status_code)
++            body = get_resp.json()
++            self.assertEqual(uuids.project_1, body['project_id'])
++            self.assertEqual(uuids.user_1, body['user_id'])
++            self.assertEqual('TYPE_A', body['consumer_type'])
++            self.assertEqual(
++                256,
++                body['allocations'][uuids.rp]['resources'][orc.MEMORY_MB])
+diff --git a/releasenotes/notes/fix-allocation-retry-transaction-a7c3e91b42d08f56.yaml b/releasenotes/notes/fix-allocation-retry-transaction-a7c3e91b42d08f56.yaml
+new file mode 100644
+index 00000000..fe660f1c
+--- /dev/null
++++ b/releasenotes/notes/fix-allocation-retry-transaction-a7c3e91b42d08f56.yaml
+@@ -0,0 +1,14 @@
++---
++fixes:
++  - |
++    Fixed `bug #2191736`_, a race condition during concurrent allocation
++    writes under ``REPEATABLE-READ`` database isolation (the default in
++    MySQL/MariaDB and Percona XtraDB) where server-side retries on
++    ``ResourceProviderConcurrentUpdateDetected`` reused an outer database
++    transaction's stale snapshot while reloading the bumped resource provider
++    generation from an independent reader transaction, allowing resource
++    providers to be overcommitted beyond their inventory capacity. Each retry
++    attempt now executes consumer attribute updates and allocation writes in a
++    fresh database transaction.
++
++    .. _bug #2191736: https://launchpad.net/bugs/2191736
+-- 
+2.43.0
+
